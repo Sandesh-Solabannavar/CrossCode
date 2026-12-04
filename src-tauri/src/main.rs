@@ -47,6 +47,14 @@ use windows::{has_wsl, install_wsl, is_windows};
 
 fn main() {
     let _ = fix_path_env::fix();
+    // isideload's HTTP client (reqwest 0.13) needs a TLS backend chosen up front.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("Failed to install rustls crypto provider");
+    // Without this, isideload's network errors carry no details.
+    if let Err(e) = isideload::init() {
+        eprintln!("Failed to initialize isideload error reporting: {:?}", e);
+    }
 
     #[cfg(target_os = "linux")]
     {

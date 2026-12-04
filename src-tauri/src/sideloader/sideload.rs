@@ -1,24 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use crate::sideloader::device::{get_provider, list_devices, DeviceInfo};
-use isideload::{sideload, Error, SideloadConfiguration, SideloadLogger};
-use tauri::{Emitter, Manager, Window};
-
-pub struct TauriLogger {
-    window: Arc<Window>,
-}
-
-impl SideloadLogger for TauriLogger {
-    fn log(&self, message: &str) {
-        self.window.emit("build-output", message.to_string()).ok();
-    }
-
-    fn error(&self, error: &Error) {
-        self.window
-            .emit("build-output", format!("Error: {}", error))
-            .ok();
-    }
-}
+use tauri::{Emitter, Window};
 
 pub async fn sideload_app(
     handle: &tauri::AppHandle,
@@ -27,29 +10,34 @@ pub async fn sideload_app(
     device: DeviceInfo,
     app_path: PathBuf,
 ) -> Result<(), String> {
-    let dev_session =
-        crate::sideloader::apple::get_developer_session(&handle, &window, anisette_server.clone())
-            .await?;
-    let logger = TauriLogger {
-        window: Arc::new(window.clone()),
-    };
-    let store_dir = handle.path().app_config_dir().map_err(|e| e.to_string())?;
-
-    let config = SideloadConfiguration::new()
-        .set_store_dir(store_dir.clone())
-        .set_logger(&logger)
-        .set_machine_name("CrossCode".to_string());
+    let mut guard =
+        crate::sideloader::apple::get_sideloader(handle, window, anisette_server).await?;
 
     let provider = get_provider(&device).await?;
-    sideload::sideload_app(&provider, &dev_session, app_path, config)
+
+    window
+        .emit("build-output", "Signing and installing app...")
+        .ok();
+
+    let progress_window = window.clone();
+    let progress = move |p: f32| {
+        progress_window
+            .emit("build-output", format!("Signing: {:.0}%", p * 100.0))
+            .ok();
+        std::future::ready(())
+    };
+
+    guard
+        .get()
+        .install_app(&provider, app_path, false, Some(progress), None)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{:?}", e))?;
 
     Ok(())
 }
 
 #[tauri::command]
-pub async fn refresh_idevice(window: tauri::Window) {
+pub async fn refresh_idevice(window: Window) {
     match list_devices().await {
         Ok(devices) => {
             window

@@ -1,213 +1,259 @@
-use isideload::{developer_session::DeveloperSession, AnisetteConfiguration, AppleAccount};
-use once_cell::sync::OnceCell;
-use serde_json::Value;
-use std::{
-    sync::{mpsc::RecvTimeoutError, Arc, Mutex},
-    time::Duration,
+use futures::FutureExt;
+use isideload::{
+    anisette::remote_v3::RemoteV3AnisetteProvider,
+    auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    dev::{developer_session::DeveloperSession, teams::TeamsApi},
+    sideload::{
+        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        sideloader::Sideloader,
+        SideloaderBuilder,
+    },
+    util::{
+        callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
+        fs_storage::FsStorage,
+        keyring_storage::KeyringStorage,
+        storage::SideloadingStorage,
+    },
 };
+use serde_json::Value;
+use std::time::Duration;
 use tauri::{Emitter, Listener, Manager};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::sideloader::apple_commands::{get_stored_credentials, store_credentials};
 
-pub static APPLE_ACCOUNT: OnceCell<Mutex<Option<Arc<AppleAccount>>>> = OnceCell::new();
+pub type CrossCodeSideloader = Sideloader<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>;
 
-pub async fn get_account(
-    handle: &tauri::AppHandle,
-    window: &tauri::Window,
-    anisette_server: String,
-) -> Result<Arc<AppleAccount>, String> {
-    let cell = APPLE_ACCOUNT.get_or_init(|| Mutex::new(None));
-    {
-        let account_guard = cell.lock().unwrap();
-        if let Some(account) = &*account_guard {
-            return Ok(account.clone());
-        }
+/// The logged in sideloader. Apple operations take this lock for their whole duration,
+/// so they run one at a time.
+static SIDELOADER: Mutex<Option<CrossCodeSideloader>> = Mutex::const_new(None);
+
+const STORAGE_SERVICE: &str = "crosscode";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub struct SideloaderGuard(MutexGuard<'static, Option<CrossCodeSideloader>>);
+
+impl SideloaderGuard {
+    pub fn get(&mut self) -> &mut CrossCodeSideloader {
+        self.0
+            .as_mut()
+            .expect("SideloaderGuard is only created after a successful login")
     }
-
-    let account = login(handle, window, anisette_server).await?;
-    let mut account_guard = cell.lock().unwrap();
-    *account_guard = Some(account.clone());
-    Ok(account)
 }
 
-pub async fn get_developer_session(
+/// Returns the logged in sideloader, logging in first if needed.
+/// If the stored session has expired, logs in again once.
+pub async fn get_sideloader(
     handle: &tauri::AppHandle,
     window: &tauri::Window,
     anisette_server: String,
-) -> Result<DeveloperSession, String> {
-    let account = get_account(handle, window, anisette_server.clone()).await?;
+) -> Result<SideloaderGuard, String> {
+    let mut guard = SIDELOADER.lock().await;
 
-    let mut dev_session = DeveloperSession::new(account);
-
-    let teams = match dev_session.list_teams().await {
-        Ok(t) => t,
-        Err(e) => {
-            // This code means we have been logged in for too long and we must relogin again
-            let is_22411 = match &e {
-                isideload::Error::Auth(code, _) => *code == -22411,
-                isideload::Error::DeveloperSession(code, _) => *code == -22411,
-                _ => false,
-            };
-            if is_22411 {
-                invalidate_account();
-                let account = get_account(handle, window, anisette_server).await?;
-                dev_session = DeveloperSession::new(account);
-                match dev_session.list_teams().await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return Err(format!("Failed to list teams after re-login: {:?}", e));
-                    }
-                }
-            } else {
-                return Err(format!("Failed to list teams: {:?}", e));
-            }
+    if let Some(sideloader) = guard.as_mut() {
+        // Cheap request that fails once Apple invalidates the session (error -22411).
+        if sideloader.get_dev_session().list_teams().await.is_ok() {
+            return Ok(SideloaderGuard(guard));
         }
-    };
-
-    dev_session.set_team(teams[0].clone());
-
-    Ok(dev_session)
-}
-
-pub async fn login(
-    handle: &tauri::AppHandle,
-    window: &tauri::Window,
-    anisette_server: String,
-) -> Result<Arc<AppleAccount>, String> {
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let window_clone = window.clone();
-
-    let appleid_closure = move || -> Result<(String, String), String> {
-        if let Some((email, password)) = get_stored_credentials() {
-            window_clone
-                .emit(
-                    "build-output",
-                    "Using stored Apple ID credentials".to_string(),
-                )
-                .ok();
-            return Ok((email, password));
-        }
-
-        window_clone
-            .emit("apple-id-required", ())
-            .expect("Failed to emit apple-id-required event");
-
-        let tx1 = tx.clone();
-        let handler_id_recieved = window_clone.listen("apple-id-recieved", move |event| {
-            let json = event.payload();
-            let _ = tx1.send(format!("apple-id-recieved:{}", json));
-        });
-
-        let tx2 = tx.clone();
-        let handler_id_cancelled = window_clone.listen("login-cancelled", move |_event| {
-            let _ = tx2.send("login-cancelled".to_string());
-        });
-
-        let result = rx.recv_timeout(Duration::from_secs(120));
-        window_clone.unlisten(handler_id_recieved);
-        window_clone.unlisten(handler_id_cancelled);
-
-        match result {
-            Ok(msg) if msg.starts_with("apple-id-recieved:") => {
-                let json = &msg["apple-id-recieved:".len()..];
-                let json: Value = serde_json::from_str(json).expect("Failed to parse json");
-                let apple_id = json
-                    .get("appleId")
-                    .and_then(Value::as_str)
-                    .expect("Failed to get apple_id from json")
-                    .to_string();
-                let password = json
-                    .get("applePass")
-                    .and_then(Value::as_str)
-                    .expect("Failed to get password from json")
-                    .to_string();
-                let save_credentials = json
-                    .get("saveCredentials")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-
-                if save_credentials {
-                    if let Err(e) = store_credentials(&apple_id, &password) {
-                        window_clone
-                            .emit(
-                                "build-output",
-                                format!("Failed to save credentials: {:?}", e),
-                            )
-                            .ok();
-                    }
-                }
-
-                Ok((apple_id, password))
-            }
-            Ok(msg) if msg == "login-cancelled" => {
-                window_clone
-                    .emit("build-output", "Login cancelled by user".to_string())
-                    .ok();
-                Err("Login cancelled by user".to_string())
-            }
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) | _ => {
-                window_clone
-                    .emit("build-output", "Login cancelled or timed out".to_string())
-                    .ok();
-                Err("Login cancelled or timed out".to_string())
-            }
-        }
-    };
-
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let window_clone = window.clone();
-    let tfa_closure = move || -> Result<String, String> {
-        window_clone
-            .emit("2fa-required", ())
-            .expect("Failed to emit 2fa-required event");
-
-        let tx = tx.clone();
-        let handler_id = window_clone.listen("2fa-recieved", move |event| {
-            let code = event.payload();
-            let _ = tx.send(code.to_string());
-        });
-
-        let result = rx.recv_timeout(Duration::from_secs(120));
-        window_clone.unlisten(handler_id);
-
-        match result {
-            Ok(code) => {
-                let code = code.trim_matches('"').to_string();
-                Ok(code)
-            }
-            Err(RecvTimeoutError::Timeout) => Err("2FA cancelled or timed out".to_string()),
-            Err(RecvTimeoutError::Disconnected) => Err("2FA disconnected".to_string()),
-        }
-    };
-
-    let config = AnisetteConfiguration::default();
-    let config =
-        config.set_configuration_path(handle.path().app_config_dir().map_err(|e| e.to_string())?);
-    let config = config.set_anisette_url(format!("https://{}", anisette_server));
-    window
-        .emit("build-output", "Logging in...")
-        .map_err(|e| e.to_string())?;
-
-    let account = AppleAccount::login(appleid_closure, tfa_closure, config).await;
-    if let Err(e) = account {
         window
-            .emit("build-output", "Login failed or cancelled".to_string())
+            .emit("build-output", "Apple session expired, logging in again...")
             .ok();
-        window.emit("build-output", format!("{:?}", e)).ok();
-        return Err(format!("{:?}", e));
+        *guard = None;
     }
-    let account = Arc::new(account.unwrap());
-    window
-        .emit("build-output", "Successfully logged in".to_string())
-        .map_err(|e| e.to_string())?;
 
-    Ok(account)
+    *guard = Some(login(handle, window, anisette_server).await?);
+    Ok(SideloaderGuard(guard))
 }
 
 pub fn invalidate_account() {
-    let cell = APPLE_ACCOUNT.get();
-    if let Some(account) = cell {
-        let mut account_guard = account.lock().unwrap();
-        *account_guard = None;
+    if let Ok(mut guard) = SIDELOADER.try_lock() {
+        *guard = None;
+    } else {
+        // An operation is in progress; clear it once that finishes.
+        tauri::async_runtime::spawn(async {
+            *SIDELOADER.lock().await = None;
+        });
     }
+}
+
+pub fn create_storage(handle: &tauri::AppHandle) -> Result<Box<dyn SideloadingStorage>, String> {
+    if keyring_available() {
+        Ok(Box::new(KeyringStorage::new(STORAGE_SERVICE.to_string())))
+    } else {
+        let dir = handle
+            .path()
+            .app_config_dir()
+            .map_err(|e| e.to_string())?
+            .join("isideload");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(Box::new(FsStorage::new(dir)))
+    }
+}
+
+fn keyring_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let Ok(entry) = keyring::Entry::new(STORAGE_SERVICE, "keyring_test") else {
+            return false;
+        };
+        match entry.get_password() {
+            Ok(_) => true,
+            Err(keyring::Error::NoEntry) => {
+                entry.set_password("test").is_ok() && entry.get_password().is_ok()
+            }
+            Err(_) => false,
+        }
+    })
+}
+
+/// Waits for one payload of `event` on `window`, or `None` if `cancel_event` fires or it times out.
+async fn wait_for_event(
+    window: &tauri::Window,
+    event: &str,
+    cancel_event: Option<&str>,
+) -> Option<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+
+    let tx1 = tx.clone();
+    let handler = window.listen(event, move |e| {
+        let _ = tx1.send(Some(e.payload().to_string()));
+    });
+    let cancel_handler = cancel_event.map(|cancel| {
+        let tx2 = tx.clone();
+        window.listen(cancel, move |_| {
+            let _ = tx2.send(None);
+        })
+    });
+
+    let result = tokio::time::timeout(LOGIN_TIMEOUT, rx.recv()).await;
+
+    window.unlisten(handler);
+    if let Some(cancel_handler) = cancel_handler {
+        window.unlisten(cancel_handler);
+    }
+
+    result.ok().flatten().flatten()
+}
+
+async fn get_credentials(window: &tauri::Window) -> Result<(String, String), String> {
+    if let Some(credentials) = get_stored_credentials() {
+        window
+            .emit("build-output", "Using stored Apple ID credentials")
+            .ok();
+        return Ok(credentials);
+    }
+
+    window
+        .emit("apple-id-required", ())
+        .map_err(|e| format!("Failed to request Apple ID: {}", e))?;
+
+    let Some(payload) = wait_for_event(window, "apple-id-recieved", Some("login-cancelled")).await
+    else {
+        window
+            .emit("build-output", "Login cancelled or timed out")
+            .ok();
+        return Err("Login cancelled or timed out".to_string());
+    };
+
+    let json: Value = serde_json::from_str(&payload)
+        .map_err(|e| format!("Invalid Apple ID response: {}", e))?;
+    let apple_id = json
+        .get("appleId")
+        .and_then(Value::as_str)
+        .ok_or("Apple ID missing from response")?
+        .to_string();
+    let password = json
+        .get("applePass")
+        .and_then(Value::as_str)
+        .ok_or("Password missing from response")?
+        .to_string();
+    let save_credentials = json
+        .get("saveCredentials")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if save_credentials {
+        if let Err(e) = store_credentials(&apple_id, &password) {
+            window
+                .emit(
+                    "build-output",
+                    format!("Failed to save credentials: {:?}", e),
+                )
+                .ok();
+        }
+    }
+
+    Ok((apple_id, password))
+}
+
+async fn login(
+    handle: &tauri::AppHandle,
+    window: &tauri::Window,
+    anisette_server: String,
+) -> Result<CrossCodeSideloader, String> {
+    let (email, password) = get_credentials(window).await?;
+    let email = email.to_lowercase();
+
+    let tfa_window = window.clone();
+    let tfa_closure = move |_params: TwoFactorCallbackParams| {
+        let window = tfa_window.clone();
+        async move {
+            window.emit("2fa-required", ())?;
+            match wait_for_event(&window, "2fa-recieved", None).await {
+                Some(code) => Ok(TwoFactorCallbackResponse::SubmitCode(
+                    code.trim_matches('"').to_string(),
+                )),
+                None => Ok(TwoFactorCallbackResponse::Abort),
+            }
+        }
+        .boxed()
+    };
+
+    let anisette_url = if anisette_server.starts_with("http") {
+        anisette_server
+    } else {
+        format!("https://{}", anisette_server)
+    };
+
+    window.emit("build-output", "Logging in...").ok();
+
+    let provider = RemoteV3AnisetteProvider::default_provider()
+        .map_err(|e| format!("Failed to create anisette provider: {:?}", e))?
+        .set_serial_number("0".to_string())
+        .set_storage(create_storage(handle)?)
+        .set_url(&anisette_url);
+
+    let mut account = match AppleAccount::builder(&email)
+        .anisette_provider(provider)
+        .login(&password, Box::new(tfa_closure))
+        .await
+    {
+        Ok(account) => account,
+        Err(e) => {
+            window
+                .emit("build-output", "Login failed or cancelled")
+                .ok();
+            window.emit("build-output", format!("{:?}", e)).ok();
+            return Err(format!("{:?}", e));
+        }
+    };
+
+    let dev_session = DeveloperSession::from_account(&mut account)
+        .await
+        .map_err(|e| format!("Failed to create developer session: {:?}", e))?;
+
+    let sideloader = SideloaderBuilder::new(dev_session, email)
+        .machine_name("CrossCode".to_string())
+        .storage(create_storage(handle)?)
+        .extensions_behavior(ExtensionsBehaviorSelection::Fixed(
+            ExtensionsBehavior::ReuseMain,
+        ))
+        // Same as before the isideload upgrade: fail with an error and let the user
+        // revoke a certificate from Settings > Certificates, never revoke silently.
+        .max_certs_behavior(MaxCertsBehavior::Error)
+        .build();
+
+    window.emit("build-output", "Successfully logged in").ok();
+
+    Ok(sideloader)
 }
