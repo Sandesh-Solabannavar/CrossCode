@@ -1,7 +1,7 @@
 use crate::{
     builder::config::TomlConfig,
     sideloader::{
-        apple::get_developer_session,
+        apple::get_sideloader,
         device::{get_provider, DeviceInfo},
     },
 };
@@ -39,7 +39,7 @@ pub async fn start_stream_stdout(
     let proxy = CoreDeviceProxy::connect(&provider)
         .await
         .map_err(|e| format!("Failed to connect to device proxy: {}", e))?;
-    let rsd_port = proxy.handshake.server_rsd_port;
+    let rsd_port = proxy.tunnel_info().server_rsd_port;
 
     let adapter = proxy
         .create_software_tunnel()
@@ -144,9 +144,10 @@ async fn get_bundle_id(
     let config = TomlConfig::load_or_default(PathBuf::from(folder))?;
     let bundle_id = config.project.bundle_id;
 
-    let session = get_developer_session(handle, window, anisette_server).await?;
+    let mut guard = get_sideloader(handle, window, anisette_server).await?;
 
-    let team_id = session
+    let team_id = guard
+        .get()
         .get_team()
         .await
         .map_err(|e| format!("Failed to get team: {:?}", e))?

@@ -1,9 +1,16 @@
-use isideload::developer_session::{DeveloperDeviceType, ListAppIdsResponse};
+use isideload::{
+    anisette::remote_v3::ANISETTE_STATE_KEY,
+    dev::{
+        app_ids::{AppIdsApi, ListAppIdsResponse},
+        certificates::CertificatesApi,
+        device_type::DeveloperDeviceType,
+    },
+};
 use keyring::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-use crate::sideloader::apple::APPLE_ACCOUNT;
+use crate::sideloader::apple::{create_storage, get_sideloader, invalidate_account};
 
 pub fn store_credentials(email: &str, password: &str) -> Result<(), KeyringError> {
     let email_entry = Entry::new("crosscode", "apple_id_email")?;
@@ -50,21 +57,25 @@ pub fn delete_stored_credentials() -> Result<(), String> {
         .delete_password()
         .map_err(|e| format!("Keyring error: {:?}", e))?;
 
-    if let Some(account) = APPLE_ACCOUNT.get() {
-        let mut account_guard = account.lock().unwrap();
-        *account_guard = None;
-    }
+    invalidate_account();
     Ok(())
 }
 
 #[tauri::command]
 pub async fn reset_anisette(handle: tauri::AppHandle) -> Result<(), String> {
+    // Anisette state written by isideload 0.1.x
     let config_dir = handle.path().app_config_dir().map_err(|e| e.to_string())?;
     let status_path = config_dir.join("state.plist");
     if status_path.exists() {
         std::fs::remove_file(&status_path).map_err(|e| e.to_string())?;
     }
 
+    // Anisette state written by isideload 0.6
+    create_storage(&handle)?
+        .delete(ANISETTE_STATE_KEY)
+        .map_err(|e| format!("Failed to delete anisette state: {:?}", e))?;
+
+    invalidate_account();
     Ok(())
 }
 
@@ -82,24 +93,24 @@ pub async fn get_certificates(
     window: tauri::Window,
     anisette_server: String,
 ) -> Result<Vec<CertificateInfo>, String> {
-    let dev_session =
-        crate::sideloader::apple::get_developer_session(&handle, &window, anisette_server.clone())
-            .await?;
-    let team = dev_session
+    let mut guard = get_sideloader(&handle, &window, anisette_server).await?;
+    let sideloader = guard.get();
+    let team = sideloader
         .get_team()
         .await
         .map_err(|e| format!("Failed to get developer team: {:?}", e))?;
-    let certificates = dev_session
-        .list_all_development_certs(DeveloperDeviceType::Ios, &team)
+    let certificates = sideloader
+        .get_dev_session()
+        .list_all_development_certs(&team, DeveloperDeviceType::Ios)
         .await
         .map_err(|e| format!("Failed to get development certificates: {:?}", e))?;
     Ok(certificates
         .into_iter()
         .map(|cert| CertificateInfo {
-            name: cert.name,
-            certificate_id: cert.certificate_id,
-            serial_number: cert.serial_number,
-            machine_name: cert.machine_name,
+            name: cert.name.unwrap_or_default(),
+            certificate_id: cert.certificate_id.unwrap_or_default(),
+            serial_number: cert.serial_number.unwrap_or_default(),
+            machine_name: cert.machine_name.unwrap_or_default(),
         })
         .collect())
 }
@@ -111,15 +122,15 @@ pub async fn revoke_certificate(
     anisette_server: String,
     serial_number: String,
 ) -> Result<(), String> {
-    let dev_session =
-        crate::sideloader::apple::get_developer_session(&handle, &window, anisette_server.clone())
-            .await?;
-    let team = dev_session
+    let mut guard = get_sideloader(&handle, &window, anisette_server).await?;
+    let sideloader = guard.get();
+    let team = sideloader
         .get_team()
         .await
         .map_err(|e| format!("Failed to get developer team: {:?}", e))?;
-    dev_session
-        .revoke_development_cert(DeveloperDeviceType::Ios, &team, &serial_number)
+    sideloader
+        .get_dev_session()
+        .revoke_development_cert(&team, &serial_number, DeveloperDeviceType::Ios)
         .await
         .map_err(|e| format!("Failed to revoke development certificates: {:?}", e))?;
     Ok(())
@@ -131,18 +142,17 @@ pub async fn list_app_ids(
     window: tauri::Window,
     anisette_server: String,
 ) -> Result<ListAppIdsResponse, String> {
-    let dev_session =
-        crate::sideloader::apple::get_developer_session(&handle, &window, anisette_server.clone())
-            .await?;
-    let team = dev_session
+    let mut guard = get_sideloader(&handle, &window, anisette_server).await?;
+    let sideloader = guard.get();
+    let team = sideloader
         .get_team()
         .await
         .map_err(|e| format!("Failed to get developer team: {:?}", e))?;
-    let app_ids = dev_session
-        .list_app_ids(DeveloperDeviceType::Ios, &team)
+    sideloader
+        .get_dev_session()
+        .list_app_ids(&team, DeveloperDeviceType::Ios)
         .await
-        .map_err(|e| format!("Failed to list App IDs: {:?}", e))?;
-    Ok(app_ids)
+        .map_err(|e| format!("Failed to list App IDs: {:?}", e))
 }
 
 #[tauri::command]
@@ -152,15 +162,15 @@ pub async fn delete_app_id(
     anisette_server: String,
     app_id_id: String,
 ) -> Result<(), String> {
-    let dev_session =
-        crate::sideloader::apple::get_developer_session(&handle, &window, anisette_server.clone())
-            .await?;
-    let team = dev_session
+    let mut guard = get_sideloader(&handle, &window, anisette_server).await?;
+    let sideloader = guard.get();
+    let team = sideloader
         .get_team()
         .await
         .map_err(|e| format!("Failed to get developer team: {:?}", e))?;
-    dev_session
-        .delete_app_id(DeveloperDeviceType::Ios, &team, app_id_id)
+    sideloader
+        .get_dev_session()
+        .delete_app_id(&team, &app_id_id, DeveloperDeviceType::Ios)
         .await
         .map_err(|e| format!("Failed to delete App ID: {:?}", e))?;
     Ok(())
